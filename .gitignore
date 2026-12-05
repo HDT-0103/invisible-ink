@@ -1,0 +1,21 @@
+# Rust / Cargo
+/target/
+Cargo.lock
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# SQLite Databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# macOS / Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
