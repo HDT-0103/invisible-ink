@@ -1,8 +1,9 @@
 mod config;
 mod middleware;
+mod purge;
 mod routes;
 
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 
 use anyhow::Context;
 use sqlx::{
@@ -48,6 +49,9 @@ async fn main() -> anyhow::Result<()> {
         .run(&pool)
         .await
         .context("failed to run database migrations")?;
+
+    // Start background task to periodically remove expired share links (Person 2).
+    let _purge_handle = purge::spawn_purge_task(pool.clone(), Duration::from_secs(60));
 
     let addr = config.server_addr.clone();
     let state = AppState { db: pool, config };
