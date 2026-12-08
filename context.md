@@ -1,113 +1,92 @@
-# Invisible Ink — Project Context & Progress Tracker
+# Project Context — Invisible Ink (Lab 02 Rust)
 
-> **Mục đích:** File ngữ cảnh dùng chung cho cả nhóm (commit ở thư mục gốc ngay đầu Sprint 1) để thống nhất phiên bản crate, cấu trúc thư mục, API Contract, quy chuẩn bảo mật và **cập nhật tiến độ các phần đã hoàn thành** xuyên suốt đồ án Lab 02.
-
----
-
-## 1. Thông tin nhóm & Phân công (3 Thành viên)
-
-| Vai trò | Họ và tên | MSSV | Nhánh Git | Trụ cột phụ trách |
-| :--- | :--- | :--- | :--- | :--- |
-| **Người 1** (Backend & Auth Lead) | Nguyễn Khánh Toàn | 24127252 | `feat/auth` | Cargo Workspace, Axum, SQLite (`sqlx`), Argon2id + Salt/Pepper, JWT Middleware, CRUD Notes & Pubkey API, chuẩn hóa lỗi JSON |
-| **Người 2** (Client Crypto & URL Lead) | Phạm Nguyễn Thanh Tùng | 24127260 | `feat/aes-url` | Module AES-256-GCM (`common/src/aes.rs`), CLI (`clap`) + HTTP Client (`reqwest`), URL Share (`#key=`), Auto-purge task, Benchmark |
-| **Người 3** (E2EE & Security QA Lead) | Hồ Đình Trí | 24127254 | `feat/e2ee` | Module X25519 + ECDH + HKDF-SHA256 (`common/src/e2ee.rs`), `zeroize`, API & CLI E2EE (`share`/`inbox`), QA & đóng gói ZIP |
-
-- **Luồng nhánh Git:** `feat/*` → Pull Request vào `dev` (cuối mỗi Sprint) → `main` (bản ổn định để nộp).
-- **Quy tắc merge:** Chạy `cargo check && cargo test` pass 100% trước khi tạo PR vào `dev`.
+File này dùng chung cho cả nhóm để đồng bộ kiến trúc, quy ước kỹ thuật, trạng thái tiến độ và các điểm tích hợp giữa 3 thành viên.
 
 ---
 
-## 2. Cấu trúc thư mục Workspace
+## 1. Quy chuẩn kỹ thuật chung (Đã khóa trên nhánh `dev`)
 
-```text
-invisible-ink/
-├── Cargo.toml                  # Workspace root + workspace.dependencies
-├── context.md                  # File ngữ cảnh & tiến độ dùng chung (file này)
-├── .env.example                # Mẫu biến môi trường (DATABASE_URL, SERVER_PEPPER, JWT_SECRET, SERVER_ADDR)
-├── migrations/
-│   └── 0001_init.sql           # Schema SQLite (users, notes, share_links, e2ee_shares)
-└── crates/
-    ├── common/                 # Thư viện dùng chung
-    │   └── src/
-    │       ├── lib.rs
-    │       ├── dto.rs          # Toàn bộ Request/Response DTOs & ApiErrorResponse
-    │       ├── error.rs        # CommonError (thiserror)
-    │       ├── aes.rs          # AES-256-GCM (Người 2)
-    │       └── e2ee.rs         # X25519 + HKDF-SHA256 + Zeroize (Người 3)
-    ├── server/                 # Axum REST Server
-    │   └── src/
-    │       ├── main.rs         # Entrypoint, SqlitePool, migration, AppState
-    │       ├── config.rs       # Load .env (Config::from_env)
-    │       ├── middleware.rs   # AuthUser JWT extractor (Người 1)
-    │       └── routes/
-    │           ├── mod.rs      # create_router + /health
-    │           ├── auth.rs     # /auth/register, /auth/login, /users/{username}/pubkey (Người 1)
-    │           ├── notes.rs    # /notes CRUD (Người 1)
-    │           ├── share.rs    # /notes/{id}/share, /share/{token} (Người 2)
-    │           └── e2ee.rs     # /e2ee/share, /e2ee/inbox (Người 3)
-    └── client/                 # CLI Client (clap + reqwest)
-        └── src/
-            ├── main.rs         # Khung subcommands CLI
-            └── api.rs          # HTTP Client gọi Server
-```
+- **Kiến trúc:** Zero-Knowledge Client-Server (Cargo Workspace gồm `crates/common`, `crates/server`, `crates/client`).
+- **Môi trường đã kiểm chứng:** `rustc 1.100.1` / `cargo 1.100.1`.
+- **Phiên bản crate chính (khai báo tập trung tại `Cargo.toml` gốc):**
+  - Web & Async: `axum 0.8`, `tokio 1`, `tower-http 0.6`, `reqwest 0.12`
+  - Database & CLI: `sqlx 0.8` (SQLite), `clap 4` (`derive`), `dotenvy 0.15`
+  - Cryptography: `aes-gcm 0.10`, `argon2 0.5`, `jsonwebtoken 9`, `x25519-dalek 2`, `hkdf 0.12`, `sha2 0.10`, `zeroize 1`, `rand 0.8`
+  - Utilities: `serde 1`, `serde_json 1`, `base64 0.22`, `chrono 0.4`, `url 2`, `uuid 1`, `thiserror 2`, `anyhow 1`, `tracing 0.1`
+- **Quy ước dữ liệu:**
+  - **Encoding:** Standard Base64 (`STANDARD`) cho `ciphertext_b64` / `nonce_b64` trong JSON; URL-safe Base64 không padding (`URL_SAFE_NO_PAD`) cho khóa trên URL fragment và `share_token`.
+  - **Timestamp:** UTC Unix Timestamp (`i64`, giây) qua `chrono::Utc::now().timestamp()`.
+  - **URL chia sẻ:** `http://<host>:<port>/share/<share_token>#key=<base64url_aes_key>` (fragment `#key=` chỉ xử lý ở client, tuyệt đối không gửi lên server).
+  - **Route prefix hiện tại trong `crates/server/src/routes`:** Không dùng `/api` (`/health`, `/auth/register`, `/auth/login`, `/users/{username}/pubkey`, `/notes`, `/notes/{id}`, `/notes/{id}/share`, `/share/{token}`, `/e2ee/share`, `/e2ee/inbox`).
+  - **Lỗi API JSON:** Thống nhất `{ "error": "<mô tả ngắn gọn>" }` (`common::dto::ApiErrorResponse`) kèm HTTP Status chuẩn (`400`, `401`, `403`, `404`, `409`, `410 Gone`).
 
 ---
 
-## 3. Phiên bản Công cụ & Crate đã chốt (`Cargo.toml`)
+## 2. Phần việc Người 2 đã hoàn thành (Commit `2900653` trên nhánh `dev`)
 
-- **Rust Edition:** `2021` (Workspace version `0.1.0`)
-- **Async & Web:** `tokio = "1"` (`full`), `axum = "0.8"`, `tower-http = "0.6"` (`cors`, `trace`), `reqwest = "0.12"` (`json`)
-- **Database:** `sqlx = "0.8"` (`runtime-tokio`, `sqlite`, `migrate`)
-- **CLI & Config:** `clap = "4"` (`derive`), `dotenvy = "0.15"`
-- **Cryptography (Modern, Audited ONLY):**
-  - `aes-gcm = "0.10"` (AES-256-GCM, Nonce 96-bit / 12 bytes, Tag 128-bit)
-  - `argon2 = "0.5"` (Argon2id + random salt `OsRng` + `SERVER_PEPPER`)
-  - `jsonwebtoken = "9"` (JWT HS256 có `exp`)
-  - `x25519-dalek = "2"` (`static_secrets`), `hkdf = "0.12"`, `sha2 = "0.10"`
-  - `zeroize = "1"` (`derive`)
-  - `rand = "0.8"` (`OsRng`)
-- **Utilities:** `serde = "1"`, `serde_json = "1"`, `base64 = "0.22"`, `chrono = "0.4"`, `url = "2"`, `uuid = "1"` (`v4`), `thiserror = "2"`, `anyhow = "1"`, `tracing = "0.1"`, `tracing-subscriber = "0.3"`
+### T2.1 — Module mã hóa AES-256-GCM (`crates/common/src/aes.rs`)
+- `generate_key() -> Zeroizing<[u8; 32]>` và `generate_nonce() -> [u8; 12]` dùng `OsRng`.
+- `encrypt_note` & `decrypt_note` dùng `aes_gcm::Aes256Gcm` (AEAD tag 128-bit), hỗ trợ dữ liệu nhị phân (`.txt`, `.pdf`, `.docx`...).
+- Các hàm tiện ích Base64 dùng chung cho cả `client` và `server`:
+  - `encode_key_url_safe`, `decode_key_url_safe`, `encode_url_safe` (`URL_SAFE_NO_PAD`)
+  - `encode_standard`, `decode_standard`, `decode_nonce_standard` (`STANDARD`)
+- Đã có **9 unit tests** (roundtrip text/binary/empty, nonce duy nhất, tamper test sửa 1 bit ciphertext/nonce/sai khóa, kiểm tra Base64 URL-safe).
+
+### T2.2 — HTTP Client, Lưu trữ cục bộ & CLI (`crates/client/`)
+- **`crates/client/src/api.rs` (`ApiClient`):** Đã cài đặt đầy đủ toàn bộ 12 phương thức `reqwest` cho mọi endpoint của cả 3 thành viên (`register`, `login`, `get_pubkey`, `upload_note`, `list_notes`, `download_note`, `delete_note`, `create_share`, `revoke_share`, `fetch_share`, `e2ee_share`, `e2ee_inbox`) kèm parse `ApiErrorResponse`.
+- **`crates/client/src/storage.rs` (`LocalStore`):** Lưu `session.json` (JWT) và `note_keys.json` (map `note_id -> base64url_aes_key`) tại `~/.invisible-ink` (có thể ghi đè bằng `--data-dir` hoặc biến môi trường `INVISIBLE_INK_DIR` khi test nhiều tài khoản trên cùng 1 máy).
+- **`crates/client/src/main.rs`:**
+  - Hoàn thiện các lệnh CLI: `register`, `login`, `upload`, `list`, `download`, `delete`, `share`, `revoke`, `fetch-share`.
+  - Hỗ trợ `fetch-share` qua cả `--url "http://.../share/<token>#key=..."` (dùng crate `url` tách fragment cục bộ, không gửi khóa lên server) lẫn `--token ... --key ...`.
+  - Đã có **3 unit tests** cho `build_share_url` và `parse_share_url`.
+
+### T2.3 — API Chia sẻ URL tạm thời (`crates/server/src/routes/share.rs`)
+- `POST /notes/{id}/share` (cần `AuthUser`): Kiểm tra `expires_in_secs > 0`, `max_views > 0` (`400`), kiểm tra tồn tại (`404`) & quyền sở hữu `notes.owner_id` (`403`), sinh token 24 bytes `OsRng` URL-safe, lưu `share_links` (`201 Created`).
+- `DELETE /share/{token}` (cần `AuthUser`): Kiểm tra chủ sở hữu qua JOIN `share_links` + `notes`, cập nhật `revoked = 1` (`204 No Content`).
+- `GET /share/{token}` (dùng `OptionalAuthUser`):
+  - Kiểm tra chặt: `404` nếu không tồn tại; `410 Gone` nếu đã `revoked`, hết hạn (`expires_at <= now`), hoặc hết lượt (`current_views >= max_views`); `401 Unauthorized` nếu `require_auth = true` mà thiếu/sai JWT.
+  - Tăng `current_views` nguyên tử bằng `UPDATE share_links SET current_views = current_views + 1 WHERE token = ? AND revoked = 0 AND expires_at > ? AND current_views < max_views` để chống race condition.
+- Đã có **5 integration tests** trên SQLite in-memory.
+
+### T2.4 — Background Task tự động dọn link quá hạn (`crates/server/src/purge.rs` & `crates/server/src/main.rs`)
+- `purge_expired_share_links(&SqlitePool)` xóa các dòng `share_links` có `expires_at <= now`.
+- `spawn_purge_task(pool, Duration::from_secs(60))` đã được gắn vào `crates/server/src/main.rs` ngay sau bước chạy migration.
+- Đã có **1 integration test** xác nhận chỉ xóa link hết hạn và giữ nguyên link còn hạn.
+
+### T2.5 — Benchmark AES-256-GCM & Tài liệu chạy thử
+- **`crates/common/examples/bench_aes.rs`:** Đo thời gian (ms) và tốc độ (MB/s) cho file 1 MB, 10 MB, 50 MB.
+- **`README.md`:** Hướng dẫn cài đặt môi trường, cấu hình `.env`, chạy server, dùng CLI và chạy test/benchmark.
 
 ---
 
-## 4. Quy chuẩn Bảo mật & Thiết kế Bắt buộc
+## 3. Lưu ý tích hợp cho Người 1 & Người 3
 
-1. **Zero-Knowledge Server:** Server chỉ lưu `ciphertext` (BLOB), `nonce` (12 bytes BLOB), `x25519_pubkey` và metadata. Tuyệt đối không gửi hoặc lưu plaintext hay khóa giải mã AES lên server.
-2. **Mật khẩu:** Lưu chuỗi PHC Argon2id (đã kèm salt ngẫu nhiên từ `OsRng`) kết hợp `SERVER_PEPPER` từ `.env`. Không lưu plaintext.
-3. **URL Sharing:** Khóa AES đặt sau dấu `#` (`http://<host>:<port>/share/<token>#key=<base64url_aes_key>`). Dùng `URL_SAFE_NO_PAD` cho khóa trên URL và Standard Base64 cho JSON.
-4. **Timestamp:** Thống nhất dùng UTC Unix Timestamp (`i64`, giây) qua `chrono::Utc::now().timestamp()`.
-5. **Định dạng lỗi API:** Mọi lỗi trả về JSON `{ "error": "<mô tả ngắn gọn>" }` (`ApiErrorResponse`) kèm đúng HTTP Status Code (`400`, `401`, `403`, `404`, `409`, `410`).
-6. **Chống IDOR & Giới hạn Body:** Các endpoint `/notes/{id}` phải kiểm tra `note.owner_id == auth.user_id` (`403` nếu sai chủ). Cần cấu hình `DefaultBodyLimit` trên server đủ lớn cho file benchmark 10MB–50MB.
-7. **Quy định Báo cáo:** Không dán mã nguồn vào báo cáo PDF; dùng Sơ đồ kiến trúc & Sequence Diagram; ghi rõ version `rustc`, `cargo` và các crate.
+### Dành cho Người 1 (Backend & Auth Lead)
+- **`middleware.rs` (`AuthUser`):** `share.rs` định nghĩa sẵn `OptionalAuthUser` tự động gọi `AuthUser::from_request_parts` khi request có header `Authorization`. Người 1 chỉ cần cài đúng `FromRequestParts<AppState> for AuthUser` trả về `401 Unauthorized` khi token sai/hết hạn là toàn bộ route `share` (kể cả `require_auth = true`) sẽ tự động chạy thông mà **không cần sửa `share.rs`**.
+- **`notes.rs`:** Khi cài `POST /notes` và `GET /notes/{id}`, có thể tái sử dụng trực tiếp `common::aes::{encode_standard, decode_standard, decode_nonce_standard}` để thống nhất chuẩn Base64.
+- **`server/src/main.rs`:** Đã gắn sẵn `purge::spawn_purge_task`, khi merge tránh làm mất dòng khởi chạy này.
+
+### Dành cho Người 3 (E2EE & Security QA Lead)
+- **`crates/client/src/api.rs`:** Đã cài sẵn `get_pubkey`, `e2ee_share`, `e2ee_inbox` — Người 3 có thể gọi trực tiếp từ CLI.
+- **`crates/client/src/main.rs`:**
+  - Lệnh `Register` hiện nhận tạm `--pubkey` mặc định rỗng; khi hoàn thiện `common::e2ee::generate_identity_keypair()`, Người 3 chỉ cần sinh cặp khóa X25519 tại đây, lưu Private Key vào thư mục của `LocalStore` (ví dụ `identity_key.json`) và gửi Public Key lên server.
+  - Lệnh `E2eeShare` và `E2eeInbox` đang để sẵn nhánh `match` chờ Người 3 nối logic `wrap_note_key_for_recipient` / `unwrap_note_key` và lấy khóa ghi chú từ `store.load_note_key(&note_id)`.
+- **`crates/common/src/aes.rs`:** `generate_key()` và `decode_key_url_safe()` đã bọc `Zeroizing<[u8; 32]>`.
 
 ---
 
-## 5. Nhật ký Tiến độ (Progress Tracker)
+## 4. Trạng thái kiểm thử hiện tại
 
-> **Quy ước cập nhật:** Mỗi khi hoàn thành một task/tính năng, đánh dấu `[x]` và ghi ngắn gọn ngày/commit/ghi chú bên dưới.
+Chạy `cargo test --workspace` trên nhánh `dev`:
+- `common`: **9/9 passed**
+- `server`: **6/6 passed**
+- `client`: **3/3 passed**
+- Tổng: **18/18 passed** (0 failed).
 
-### Sprint 1 — Khởi tạo & Nền tảng
-- [x] **T1.1 (Khởi tạo Workspace & DB — Commit `4b1f2a9`):**
-  - Tạo Cargo Workspace (`common`, `server`, `client`) và khóa phiên bản crate trong `Cargo.toml`.
-  - Khai báo toàn bộ DTOs chuẩn trong `crates/common/src/dto.rs` và `CommonError` trong `crates/common/src/error.rs`.
-  - Tạo `migrations/0001_init.sql` (4 bảng `users`, `notes`, `share_links`, `e2ee_shares` với `PRAGMA foreign_keys = ON`).
-  - Dựng `crates/server/src/main.rs` (kết nối `SqlitePool`, chạy migration tự động, `AppState`), `config.rs`, route stub và `/health`.
-  - Dựng khung CLI `clap` trong `crates/client/src/main.rs` và `api.rs`.
-  - *Lưu ý cần hoàn thiện thêm ở T1.1/T1.4:* Ping DB thật trong `/health`, đồng bộ tiền tố `/api` (nếu dùng theo API Contract), và cấu hình `DefaultBodyLimit`.
-- [ ] **T1.2 (Người 1 — Auth & JWT):** `AppError`, `POST /auth/register` (Argon2id + `OsRng` salt + `SERVER_PEPPER`), `POST /auth/login` (JWT HS256), `AuthUser` extractor trong `middleware.rs`.
-- [ ] **T2.1 (Người 2 — AES-256-GCM):** Hoàn thiện `encrypt_note` & `decrypt_note` trong `crates/common/src/aes.rs` + unit test.
-- [ ] **T2.2 (Người 2 — CLI & HTTP Client):** Nối `crates/client` gọi API server qua `reqwest`.
-- [ ] **T3.1 (Người 3 — X25519 + HKDF):** Hoàn thiện `crates/common/src/e2ee.rs` + unit test.
-- [ ] **T3.2 (Người 3 — Zeroize):** Tích hợp `Zeroizing` / `ZeroizeOnDrop` cho toàn bộ khóa nhạy cảm.
+Số liệu benchmark thực nghiệm (`cargo run -p common --example bench_aes --release`, `rustc 1.100.1`, CPU Intel Core i5-12450HX):
 
-### Sprint 2 — Nghiệp vụ & Tích hợp
-- [ ] **T1.3 (Người 1):** `POST /notes`, `GET /notes`, `GET /notes/{id}`, `DELETE /notes/{id}` (anti-IDOR), `GET /users/{username}/pubkey`.
-- [ ] **T1.4 (Người 1):** Chuẩn hóa `AppError` toàn server, cấu hình `DefaultBodyLimit`, ghép router `share` & `e2ee`.
-- [ ] **T2.3 (Người 2):** API & CLI chia sẻ URL tạm thời (`#key=`).
-- [ ] **T2.4 (Người 2):** Background task `tokio::spawn` dọn dẹp link quá hạn.
-- [ ] **T3.3 (Người 3):** API & CLI chia sẻ E2EE (`share` / `inbox`) + lưu private key cục bộ.
-
-### Sprint 3 — Kiểm thử, Benchmark & Báo cáo
-- [ ] **T1.5 (Người 1):** Integration test Auth & Notes + Sơ đồ kiến trúc tổng & Auth + Báo cáo Phần 1.
-- [ ] **T2.5 (Người 2):** Integration test AES & URL + Benchmark 1MB/10MB/50MB + Sơ đồ URL + Báo cáo Phần 2.
-- [ ] **T3.4 & T3.5 (Người 3):** Integration test E2EE + `project_02_test/` + Sơ đồ E2EE + Ghép báo cáo PDF & đóng gói `<MSSV1-MSSV2-MSSV3>.zip`.
+| Dung lượng | Enc Time (ms) | Enc Speed (MB/s) | Dec Time (ms) | Dec Speed (MB/s) |
+| :--- | :---: | :---: | :---: | :---: |
+| 1 MB | 1.94 | 515.37 | 2.23 | 449.38 |
+| 10 MB | 13.26 | 754.16 | 17.10 | 584.78 |
+| 50 MB | 86.23 | 579.83 | 81.72 | 611.87 |
