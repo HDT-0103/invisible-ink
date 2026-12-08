@@ -3,10 +3,10 @@ pub mod e2ee;
 pub mod notes;
 pub mod share;
 
-use axum::{routing::get, Json, Router};
+use axum::{middleware::map_response, routing::get, Json, Router};
 use serde_json::{json, Value};
 
-use crate::AppState;
+use crate::{error::normalize_errors, AppState};
 
 /// Combines health check and all feature sub-routers.
 pub fn create_router(state: AppState) -> Router {
@@ -16,6 +16,7 @@ pub fn create_router(state: AppState) -> Router {
         .merge(notes::router())
         .merge(share::router())
         .merge(e2ee::router())
+        .layer(map_response(normalize_errors))
         .with_state(state)
 }
 

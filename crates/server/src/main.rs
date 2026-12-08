@@ -1,7 +1,10 @@
 mod config;
+mod error;
 mod middleware;
 mod purge;
 mod routes;
+#[cfg(test)]
+mod tests;
 
 use std::{str::FromStr, time::Duration};
 

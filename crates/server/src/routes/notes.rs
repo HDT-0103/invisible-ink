@@ -1,78 +1,172 @@
-//! Encrypted notes CRUD routes (Owner: Person 1).
+//! Encrypted notes CRUD routes (Owner: Person 1). All protected by `AuthUser`.
 //!
-//! Endpoints to implement (all protected by `AuthUser`):
-//! - `POST /notes`: Upload an encrypted note (`UploadNoteRequest` -> `UploadNoteResponse`).
-//! - `GET /notes`: List all notes owned by the authenticated user (`Vec<NoteSummary>`).
-//! - `GET /notes/{id}`: Download ciphertext + nonce for a note owned by the user (`NoteDownloadResponse`).
-//! - `DELETE /notes/{id}`: Delete a note owned by the user.
+//! The server only ever sees ciphertext and nonce; it never receives the AES key.
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use common::dto::{ApiErrorResponse, UploadNoteRequest};
+use chrono::Utc;
+use common::{
+    aes::{decode_nonce_standard, decode_standard, encode_standard},
+    dto::{NoteDownloadResponse, NoteSummary, UploadNoteRequest, UploadNoteResponse},
+};
+use uuid::Uuid;
 
-use crate::{middleware::AuthUser, AppState};
+use crate::{
+    error::{api_error, internal_error, ApiError},
+    middleware::AuthUser,
+    AppState,
+};
+
+/// Axum's default limit is 2 MB; this fits a 50 MB file after Base64 expansion.
+const MAX_UPLOAD_BODY: usize = 80 * 1024 * 1024;
+/// Size of the AES-GCM authentication tag appended to every ciphertext.
+const GCM_TAG_LEN: usize = 16;
+const MAX_FILENAME_LEN: usize = 255;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/notes", post(upload_note).get(list_notes))
+        .route(
+            "/notes",
+            post(upload_note)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY))
+                .get(list_notes),
+        )
         .route("/notes/{id}", get(download_note).delete(delete_note))
 }
 
+/// The filename is later used by the client as an output path, so it must be a bare name.
+fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_FILENAME_LEN
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// 404 if the note does not exist, 403 if it belongs to someone else.
+async fn require_owner(state: &AppState, auth: &AuthUser, note_id: &str) -> Result<(), ApiError> {
+    let (owner_id,): (String,) = sqlx::query_as("SELECT owner_id FROM notes WHERE id = ?")
+        .bind(note_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "note not found"))?;
+
+    if owner_id != auth.user_id {
+        tracing::warn!(user = %auth.username, note_id, "denied access to another user's note");
+        return Err(api_error(StatusCode::FORBIDDEN, "you do not own this note"));
+    }
+    Ok(())
+}
+
 async fn upload_note(
-    _auth: AuthUser,
-    State(_state): State<AppState>,
-    Json(_payload): Json<UploadNoteRequest>,
-) -> (StatusCode, Json<ApiErrorResponse>) {
-    // TODO(Person 1): Decode base64 ciphertext/nonce and insert into `notes`.
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(ApiErrorResponse {
-            error: "POST /notes not implemented yet (Person 1)".to_string(),
-        }),
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<UploadNoteRequest>,
+) -> Result<(StatusCode, Json<UploadNoteResponse>), ApiError> {
+    let bad = |msg: &str| api_error(StatusCode::BAD_REQUEST, msg);
+
+    if !is_safe_filename(&payload.filename) {
+        return Err(bad("invalid filename"));
+    }
+    let nonce = decode_nonce_standard(&payload.nonce_b64)
+        .map_err(|_| bad("nonce_b64 must be base64 of 12 bytes"))?;
+    let ciphertext = decode_standard(&payload.ciphertext_b64)
+        .map_err(|_| bad("ciphertext_b64 is not valid base64"))?;
+    if ciphertext.len() < GCM_TAG_LEN {
+        return Err(bad("ciphertext is shorter than the AES-GCM tag"));
+    }
+
+    let note_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO notes (id, owner_id, filename, ciphertext, nonce, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
+    .bind(&note_id)
+    .bind(&auth.user_id)
+    .bind(&payload.filename)
+    .bind(&ciphertext)
+    .bind(&nonce[..])
+    .bind(Utc::now().timestamp())
+    .execute(&state.db)
+    .await
+    .map_err(internal_error)?;
+
+    Ok((StatusCode::CREATED, Json(UploadNoteResponse { note_id })))
 }
 
 async fn list_notes(
-    _auth: AuthUser,
-    State(_state): State<AppState>,
-) -> (StatusCode, Json<ApiErrorResponse>) {
-    // TODO(Person 1): Query `notes` where `owner_id = auth.user_id`.
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(ApiErrorResponse {
-            error: "GET /notes not implemented yet (Person 1)".to_string(),
-        }),
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<NoteSummary>>, ApiError> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, filename, created_at FROM notes WHERE owner_id = ?
+         ORDER BY created_at DESC, id",
     )
+    .bind(&auth.user_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal_error)?;
+
+    let notes = rows
+        .into_iter()
+        .map(|(id, filename, created_at)| NoteSummary {
+            id,
+            filename,
+            created_at,
+        })
+        .collect();
+    Ok(Json(notes))
 }
 
 async fn download_note(
-    _auth: AuthUser,
-    State(_state): State<AppState>,
-    Path(_id): Path<String>,
-) -> (StatusCode, Json<ApiErrorResponse>) {
-    // TODO(Person 1): Fetch note owned by `auth.user_id` and return `NoteDownloadResponse`.
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(ApiErrorResponse {
-            error: "GET /notes/{id} not implemented yet (Person 1)".to_string(),
-        }),
-    )
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<NoteDownloadResponse>, ApiError> {
+    require_owner(&state, &auth, &id).await?;
+
+    let (filename, ciphertext, nonce, created_at): (String, Vec<u8>, Vec<u8>, i64) =
+        sqlx::query_as(
+            "SELECT filename, ciphertext, nonce, created_at FROM notes
+             WHERE id = ? AND owner_id = ?",
+        )
+        .bind(&id)
+        .bind(&auth.user_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "note not found"))?;
+
+    Ok(Json(NoteDownloadResponse {
+        id,
+        filename,
+        ciphertext_b64: encode_standard(&ciphertext),
+        nonce_b64: encode_standard(&nonce),
+        created_at,
+    }))
 }
 
 async fn delete_note(
-    _auth: AuthUser,
-    State(_state): State<AppState>,
-    Path(_id): Path<String>,
-) -> (StatusCode, Json<ApiErrorResponse>) {
-    // TODO(Person 1): Delete note if owned by `auth.user_id`.
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(ApiErrorResponse {
-            error: "DELETE /notes/{id} not implemented yet (Person 1)".to_string(),
-        }),
-    )
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_owner(&state, &auth, &id).await?;
+
+    // share_links and e2ee_shares rows are removed by ON DELETE CASCADE.
+    sqlx::query("DELETE FROM notes WHERE id = ? AND owner_id = ?")
+        .bind(&id)
+        .bind(&auth.user_id)
+        .execute(&state.db)
+        .await
+        .map_err(internal_error)?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
