@@ -1,11 +1,13 @@
-//! Stubbed `reqwest` HTTP client wrapper for the Invisible Ink server API.
+//! `reqwest` HTTP client wrapper for the Invisible Ink server API (Owner: Person 2).
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use common::dto::{
-    AuthResponse, CreateShareRequest, CreateShareResponse, E2eeInboxItem, E2eeShareRequest,
-    LoginRequest, NoteDownloadResponse, NoteSummary, PubKeyResponse, RegisterRequest,
-    UploadNoteRequest, UploadNoteResponse,
+    ApiErrorResponse, AuthResponse, CreateShareRequest, CreateShareResponse, E2eeInboxItem,
+    E2eeShareRequest, LoginRequest, NoteDownloadResponse, NoteSummary, PubKeyResponse,
+    RegisterRequest, UploadNoteRequest, UploadNoteResponse,
 };
+use reqwest::{RequestBuilder, Response};
+use serde::de::DeserializeOwned;
 
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -14,6 +16,7 @@ pub struct ApiClient {
     token: Option<String>,
 }
 
+#[allow(dead_code)]
 impl ApiClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
         Self {
@@ -35,55 +38,186 @@ impl ApiClient {
         self.token.as_deref()
     }
 
-    pub async fn register(&self, _req: &RegisterRequest) -> Result<AuthResponse> {
-        todo!("Person 1: POST /auth/register")
+    pub fn set_token(&mut self, token: Option<String>) {
+        self.token = token;
     }
 
-    pub async fn login(&self, _req: &LoginRequest) -> Result<AuthResponse> {
-        todo!("Person 1: POST /auth/login")
+    fn require_auth(&self, builder: RequestBuilder) -> Result<RequestBuilder> {
+        let token = self.token.as_deref().ok_or_else(|| {
+            anyhow!("authentication required: please run `login` first")
+        })?;
+        Ok(builder.bearer_auth(token))
     }
 
-    pub async fn get_pubkey(&self, _username: &str) -> Result<PubKeyResponse> {
-        todo!("Person 1 / Person 3: GET /users/{{username}}/pubkey")
+    fn optional_auth(&self, builder: RequestBuilder) -> RequestBuilder {
+        if let Some(token) = self.token.as_deref() {
+            builder.bearer_auth(token)
+        } else {
+            builder
+        }
     }
 
-    pub async fn upload_note(&self, _req: &UploadNoteRequest) -> Result<UploadNoteResponse> {
-        todo!("Person 1: POST /notes")
+    async fn parse_json_response<T: DeserializeOwned>(resp: Response) -> Result<T> {
+        let status = resp.status();
+        if status.is_success() {
+            resp.json::<T>()
+                .await
+                .context("failed to deserialize server JSON response")
+        } else {
+            Err(Self::extract_api_error(status, resp).await)
+        }
+    }
+
+    async fn parse_empty_response(resp: Response) -> Result<()> {
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(Self::extract_api_error(status, resp).await)
+        }
+    }
+
+    async fn extract_api_error(status: reqwest::StatusCode, resp: Response) -> anyhow::Error {
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(api_err) = serde_json::from_str::<ApiErrorResponse>(&body) {
+            anyhow!("server error ({status}): {}", api_err.error)
+        } else if !body.trim().is_empty() {
+            anyhow!("server error ({status}): {}", body.trim())
+        } else {
+            anyhow!("server error ({status})")
+        }
+    }
+
+    pub async fn register(&self, req: &RegisterRequest) -> Result<AuthResponse> {
+        let url = format!("{}/auth/register", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to send POST {url}"))?;
+        Self::parse_json_response(resp).await
+    }
+
+    pub async fn login(&self, req: &LoginRequest) -> Result<AuthResponse> {
+        let url = format!("{}/auth/login", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to send POST {url}"))?;
+        Self::parse_json_response(resp).await
+    }
+
+    pub async fn get_pubkey(&self, username: &str) -> Result<PubKeyResponse> {
+        let url = format!("{}/users/{username}/pubkey", self.base_url);
+        let req = self.optional_auth(self.http.get(&url));
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("failed to send GET {url}"))?;
+        Self::parse_json_response(resp).await
+    }
+
+    pub async fn upload_note(&self, req: &UploadNoteRequest) -> Result<UploadNoteResponse> {
+        let url = format!("{}/notes", self.base_url);
+        let builder = self.require_auth(self.http.post(&url))?;
+        let resp = builder
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to send POST {url}"))?;
+        Self::parse_json_response(resp).await
     }
 
     pub async fn list_notes(&self) -> Result<Vec<NoteSummary>> {
-        todo!("Person 1: GET /notes")
+        let url = format!("{}/notes", self.base_url);
+        let builder = self.require_auth(self.http.get(&url))?;
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send GET {url}"))?;
+        Self::parse_json_response(resp).await
     }
 
-    pub async fn download_note(&self, _note_id: &str) -> Result<NoteDownloadResponse> {
-        todo!("Person 1: GET /notes/{{id}}")
+    pub async fn download_note(&self, note_id: &str) -> Result<NoteDownloadResponse> {
+        let url = format!("{}/notes/{note_id}", self.base_url);
+        let builder = self.require_auth(self.http.get(&url))?;
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send GET {url}"))?;
+        Self::parse_json_response(resp).await
     }
 
-    pub async fn delete_note(&self, _note_id: &str) -> Result<()> {
-        todo!("Person 1: DELETE /notes/{{id}}")
+    pub async fn delete_note(&self, note_id: &str) -> Result<()> {
+        let url = format!("{}/notes/{note_id}", self.base_url);
+        let builder = self.require_auth(self.http.delete(&url))?;
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send DELETE {url}"))?;
+        Self::parse_empty_response(resp).await
     }
 
     pub async fn create_share(
         &self,
-        _note_id: &str,
-        _req: &CreateShareRequest,
+        note_id: &str,
+        req: &CreateShareRequest,
     ) -> Result<CreateShareResponse> {
-        todo!("Person 2: POST /notes/{{id}}/share")
+        let url = format!("{}/notes/{note_id}/share", self.base_url);
+        let builder = self.require_auth(self.http.post(&url))?;
+        let resp = builder
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to send POST {url}"))?;
+        Self::parse_json_response(resp).await
     }
 
-    pub async fn revoke_share(&self, _token: &str) -> Result<()> {
-        todo!("Person 2: DELETE /share/{{token}}")
+    pub async fn revoke_share(&self, token: &str) -> Result<()> {
+        let url = format!("{}/share/{token}", self.base_url);
+        let builder = self.require_auth(self.http.delete(&url))?;
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send DELETE {url}"))?;
+        Self::parse_empty_response(resp).await
     }
 
-    pub async fn fetch_share(&self, _token: &str) -> Result<NoteDownloadResponse> {
-        todo!("Person 2: GET /share/{{token}}")
+    pub async fn fetch_share(&self, token: &str) -> Result<NoteDownloadResponse> {
+        let url = format!("{}/share/{token}", self.base_url);
+        // Optional auth: sends Bearer token if logged in (required when `require_auth = true`).
+        // The decryption key (#key=...) is NEVER included in the HTTP request.
+        let builder = self.optional_auth(self.http.get(&url));
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send GET {url}"))?;
+        Self::parse_json_response(resp).await
     }
 
-    pub async fn e2ee_share(&self, _req: &E2eeShareRequest) -> Result<()> {
-        todo!("Person 3: POST /e2ee/share")
+    pub async fn e2ee_share(&self, req: &E2eeShareRequest) -> Result<()> {
+        let url = format!("{}/e2ee/share", self.base_url);
+        let builder = self.require_auth(self.http.post(&url))?;
+        let resp = builder
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("failed to send POST {url}"))?;
+        Self::parse_empty_response(resp).await
     }
 
     pub async fn e2ee_inbox(&self) -> Result<Vec<E2eeInboxItem>> {
-        todo!("Person 3: GET /e2ee/inbox")
+        let url = format!("{}/e2ee/inbox", self.base_url);
+        let builder = self.require_auth(self.http.get(&url))?;
+        let resp = builder
+            .send()
+            .await
+            .with_context(|| format!("failed to send GET {url}"))?;
+        Self::parse_json_response(resp).await
     }
 }
