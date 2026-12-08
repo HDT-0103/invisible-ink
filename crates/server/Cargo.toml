@@ -21,3 +21,6 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rand = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }

@@ -48,6 +48,8 @@ JWT_SECRET=replace-with-a-random-64-byte-jwt-secret
 SERVER_ADDR=127.0.0.1:3000
 ```
 
+`SERVER_PEPPER` và `JWT_SECRET` phải dài ít nhất 32 byte. Tên đăng nhập 3–32 ký tự (chữ, số, `_`, `-`, `.`), mật khẩu 8–128 byte.
+
 3. Chạy server (tự động tạo file SQLite và chạy migrations):
 
 ```powershell
