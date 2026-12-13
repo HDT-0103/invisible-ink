@@ -263,9 +263,15 @@ async fn main() -> Result<()> {
             if notes.is_empty() {
                 println!("No notes found.");
             } else {
-                println!("{:<38} {:<30} {}", "NOTE ID", "FILENAME", "CREATED AT");
+                println!(
+                    "{:<38} {:<30} {:<12} ACTIVE SHARES",
+                    "NOTE ID", "FILENAME", "CREATED AT"
+                );
                 for note in notes {
-                    println!("{:<38} {:<30} {}", note.id, note.filename, note.created_at);
+                    println!(
+                        "{:<38} {:<30} {:<12} {}",
+                        note.id, note.filename, note.created_at, note.active_shares
+                    );
                 }
             }
         }

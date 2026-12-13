@@ -105,10 +105,20 @@ async fn list_notes(
     auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<NoteSummary>>, ApiError> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT id, filename, created_at FROM notes WHERE owner_id = ?
-         ORDER BY created_at DESC, id",
+    // "Active" uses the same conditions that GET /share/{token} enforces.
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT n.id, n.filename, n.created_at, COUNT(s.token)
+         FROM notes n
+         LEFT JOIN share_links s
+           ON s.note_id = n.id
+          AND s.revoked = 0
+          AND s.expires_at > ?
+          AND s.current_views < s.max_views
+         WHERE n.owner_id = ?
+         GROUP BY n.id
+         ORDER BY n.created_at DESC, n.id",
     )
+    .bind(Utc::now().timestamp())
     .bind(&auth.user_id)
     .fetch_all(&state.db)
     .await
@@ -116,10 +126,11 @@ async fn list_notes(
 
     let notes = rows
         .into_iter()
-        .map(|(id, filename, created_at)| NoteSummary {
+        .map(|(id, filename, created_at, active_shares)| NoteSummary {
             id,
             filename,
             created_at,
+            active_shares,
         })
         .collect();
     Ok(Json(notes))

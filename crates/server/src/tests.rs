@@ -335,6 +335,49 @@ async fn deleting_a_note_also_removes_its_share_links() {
 }
 
 #[tokio::test]
+async fn list_counts_only_shares_that_can_still_be_opened() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice").await;
+    let shared = server.upload_id(&alice).await;
+    let unshared = server.upload_id(&alice).await;
+
+    let future = Utc::now().timestamp() + 600;
+    let past = Utc::now().timestamp() - 600;
+    // (token, expires_at, current_views, revoked), each link allowing 2 views.
+    for (token, expires_at, views, revoked) in [
+        ("fresh", future, 0, false),
+        ("one-view-left", future, 1, false),
+        ("expired", past, 0, false),
+        ("used-up", future, 2, false),
+        ("revoked", future, 0, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO share_links (token, note_id, expires_at, max_views, current_views, require_auth, revoked)
+             VALUES (?, ?, ?, 2, ?, 0, ?)",
+        )
+        .bind(token)
+        .bind(&shared)
+        .bind(expires_at)
+        .bind(views)
+        .bind(revoked)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    }
+
+    let list: Vec<NoteSummary> = server
+        .get("/notes", Some(&alice))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 2);
+    let count = |id: &str| list.iter().find(|n| n.id == id).unwrap().active_shares;
+    assert_eq!(count(&shared), 2);
+    assert_eq!(count(&unshared), 0);
+}
+
+#[tokio::test]
 async fn upload_validates_filename_and_payload() {
     let server = TestServer::start().await;
     let alice = server.register("alice").await;

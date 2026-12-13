@@ -50,6 +50,8 @@ pub struct NoteSummary {
     pub id: String,
     pub filename: String,
     pub created_at: i64,
+    /// Share links that can still be opened: not revoked, not expired, views left.
+    pub active_shares: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

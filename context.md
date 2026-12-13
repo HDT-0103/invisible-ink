@@ -79,6 +79,7 @@ File này dùng chung cho cả nhóm để đồng bộ kiến trúc, quy ước
 
 - Auth: `POST /auth/register`, `POST /auth/login` (Argon2id + pepper, JWT HS256 hạn 1 giờ), extractor `AuthUser`, `GET /users/{username}/pubkey`.
 - Notes: upload, list, download, delete; không tồn tại `404`, không phải chủ `403`. `POST /notes` trả `201`.
+- `GET /notes` trả thêm `active_shares` (số link chưa thu hồi, chưa hết hạn, còn lượt xem); lệnh CLI `list` hiện cột `ACTIVE SHARES`.
 - Lỗi: `server/src/error.rs` (`ApiError`, `api_error`, `internal_error`); router tự đổi lỗi mặc định của Axum sang JSON.
 - Test: `server/src/tests.rs`. Phần báo cáo: `docs/bao_cao_phan_1_tong_quan_thiet_ke.md`.
 
@@ -86,7 +87,7 @@ File này dùng chung cho cả nhóm để đồng bộ kiến trúc, quy ước
 - Cả nhóm: `SERVER_PEPPER`, `JWT_SECRET` phải từ 32 byte. Mật khẩu từ 8 byte.
 - Người 3: `x25519_public_key` là Base64 `STANDARD` của 32 byte; để rỗng vẫn đăng ký được nhưng tra pubkey sẽ `404`. `POST /e2ee/share` cần tự kiểm tra chủ sở hữu note. Body mặc định tối đa 2 MB.
 - Người 2: server đã chặn tên tệp chứa đường dẫn, nhưng client vẫn nên chỉ lấy `file_name()` trước khi ghi (phòng server độc hại), và hiện ghi đè tệp trùng tên.
-- Còn tồn tại: `cargo build` báo 5 warning "unused dependency" ở `common` (`hkdf`, `sha2`, `x25519-dalek`, `serde_json`, `uuid`); `cargo clippy` báo 1 warning ở `client`. `Cargo.lock` đang bị `.gitignore`, nên commit để bản nộp build đúng phiên bản.
+- Còn tồn tại: `cargo build` báo 3 warning "unused dependency" ở `common` (`hkdf`, `sha2`, `x25519-dalek`, chờ E2EE dùng tới); `cargo clippy` báo 1 warning `type_complexity` ở `common/src/e2ee.rs`. `Cargo.lock` đang bị `.gitignore`, nên commit để bản nộp build đúng phiên bản.
 
 ---
 
@@ -94,9 +95,9 @@ File này dùng chung cho cả nhóm để đồng bộ kiến trúc, quy ước
 
 Chạy `cargo test --workspace` trên nhánh `feat/auth`:
 - `common`: **9/9 passed**
-- `server`: **18/18 passed**
+- `server`: **19/19 passed**
 - `client`: **3/3 passed**
-- Tổng: **30/30 passed** (0 failed).
+- Tổng: **31/31 passed** (0 failed).
 
 Số liệu benchmark thực nghiệm (`cargo run -p common --example bench_aes --release`, `rustc 1.100.1`, CPU Intel Core i5-12450HX):
 
