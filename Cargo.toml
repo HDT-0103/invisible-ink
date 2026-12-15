@@ -28,7 +28,13 @@ clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
 
 # Cryptography (Modern, Audited ONLY)
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+# Không dùng trực tiếp: chỉ để bật feature `zeroize` cho crate con của aes-gcm.
+# Riêng feature `zeroize` của aes-gcm chỉ xóa khóa GHASH tạm lúc khởi tạo; lịch khóa AES
+# (suy ra từ KEK/khóa note) chỉ được ghi 0 khi drop nếu bật `aes/zeroize`, tương tự `polyval`.
+aes = { version = "0.8", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+polyval = { version = "0.6", features = ["zeroize"] }
 argon2 = "0.5"
 jsonwebtoken = "9"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
