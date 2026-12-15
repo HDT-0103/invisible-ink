@@ -15,7 +15,7 @@ shopt -s nullglob
 PARTS=("$ROOT"/docs/bao_cao_phan_*.md)
 [[ ${#PARTS[@]} -gt 0 ]] || { echo "Không có docs/bao_cao_phan_*.md"; exit 1; }
 for n in 1 2 3; do
-    ls "$ROOT"/docs/bao_cao_phan_"$n"_*.md >/dev/null 2>&1 || echo "CẢNH BÁO: chưa có Phần $n của báo cáo"
+    compgen -G "$ROOT/docs/bao_cao_phan_${n}_*.md" >/dev/null || echo "CẢNH BÁO: chưa có Phần $n của báo cáo"
 done
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
