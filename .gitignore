@@ -22,3 +22,4 @@
 
 # Log kiểm thử sinh lại mỗi lần chạy; bản nộp lấy log mới từ package.sh
 /project_02_test/logs/
+/dist/

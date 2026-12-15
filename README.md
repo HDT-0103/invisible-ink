@@ -113,6 +113,21 @@ cargo run -p client -- fetch-share --token <TOKEN> --key <BASE64URL_KEY> --out .
 cargo run -p client -- revoke --token <TOKEN>
 ```
 
+### Chia sẻ đầu-cuối E2EE (X25519 + HKDF-SHA256 + AES-256-GCM)
+
+`register` tự sinh cặp khóa X25519: khóa công khai gửi lên server, khóa bí mật lưu tại `identity_key.json` (quyền 600) trong thư mục dữ liệu cục bộ.
+
+```powershell
+# Bob in dấu vân tay khóa của mình rồi đọc cho Alice qua kênh khác (gặp mặt, gọi điện)
+cargo run -p client -- --data-dir ./bob e2ee-fingerprint
+
+# Alice bọc khóa của ghi chú cho Bob; sai dấu vân tay thì hủy, không gửi gì
+cargo run -p client -- --data-dir ./alice e2ee-share --note-id <NOTE_ID> --recipient bob --fingerprint "<DẤU_VÂN_TAY_CỦA_BOB>"
+
+# Bob mở hộp thư: tự mở khóa và giải mã, ghi tệp vào --out-dir (không ghi đè tệp đã có)
+cargo run -p client -- --data-dir ./bob e2ee-inbox --out-dir ./inbox
+```
+
 > **Tùy chọn thư mục dữ liệu cục bộ:** Dùng cờ `--data-dir <PATH>` hoặc biến môi trường `INVISIBLE_INK_DIR` để tách phiên đăng nhập/khóa giữa nhiều tài khoản khi demo trên cùng một máy.
 
 ## 5. Chạy Kiểm thử & Benchmark
@@ -137,6 +152,14 @@ cargo test -p server purge::tests
 
 # Test parse URL fragment trên CLI client
 cargo test -p client
+```
+
+### Kiểm thử đầy đủ và ma trận kịch bản
+
+Thư mục `project_02_test/` chứa ma trận kịch bản cho 4 mảng (Auth, AES, URL, E2EE), kịch bản đầu-cuối qua CLI và script chạy toàn bộ (build, test, clippy, E2E), log ghi vào `project_02_test/logs/`:
+
+```bash
+bash project_02_test/run_all_tests.sh
 ```
 
 ### Chạy Benchmark AES-256-GCM (1 MB, 10 MB, 50 MB)
