@@ -56,6 +56,30 @@ pub fn generate_identity_keypair() -> (Zeroizing<[u8; X25519_KEY_SIZE]>, [u8; X2
     (Zeroizing::new(secret.to_bytes()), public.to_bytes())
 }
 
+/// Tính lại pubkey `B = b·G` từ khóa bí mật `b` (chiều dễ; chiều ngược lại là ECDLP).
+/// Client dùng để tự in fingerprint của mình mà không phải tin bản pubkey trên server.
+pub fn public_key_from_secret(secret: &[u8; X25519_KEY_SIZE]) -> [u8; X25519_KEY_SIZE] {
+    PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
+}
+
+/// Dấu vân tay (fingerprint) của một pubkey X25519: SHA-256, viết hex, chia nhóm 4 ký tự.
+///
+/// Chống MITM: server có thể tráo pubkey của Bob bằng pubkey của chính nó. Alice so dấu vân
+/// tay CLI in ra với dấu vân tay Bob đọc cho qua kênh khác (gặp mặt, gọi điện). Khớp thì
+/// đúng là khóa của Bob. Băm toàn bộ 32 byte nên đổi 1 bit pubkey là đổi hẳn chuỗi này.
+pub fn fingerprint(pubkey: &[u8; X25519_KEY_SIZE]) -> String {
+    use sha2::Digest;
+    let hex: String = Sha256::digest(pubkey)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).expect("hex is ASCII"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Từ shared secret ECDH dẫn xuất khóa bọc (KEK) 32 byte. Dùng chung cho cả wrap và unwrap
 /// để hai bên chắc chắn ra cùng một KEK.
 ///
@@ -226,6 +250,17 @@ mod tests {
     fn aes_key_schedule_is_zeroized_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<aes::Aes256>();
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_sensitive_to_every_bit() {
+        let (_, public) = generate_identity_keypair();
+        let fp = fingerprint(&public);
+        assert_eq!(fp, fingerprint(&public));
+        assert_eq!(fp.len(), 64 + 15, "64 ký tự hex + 15 dấu cách");
+        let mut other = public;
+        other[31] ^= 0x01;
+        assert_ne!(fp, fingerprint(&other));
     }
 
     // ---------- Cần unwrap_note_key (bài của Người 3) — đây là "đề bài" phải làm cho pass ----------
