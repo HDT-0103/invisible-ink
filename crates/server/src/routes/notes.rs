@@ -50,7 +50,11 @@ fn is_safe_filename(name: &str) -> bool {
 }
 
 /// 404 if the note does not exist, 403 if it belongs to someone else.
-async fn require_owner(state: &AppState, auth: &AuthUser, note_id: &str) -> Result<(), ApiError> {
+pub(crate) async fn require_owner(
+    state: &AppState,
+    auth: &AuthUser,
+    note_id: &str,
+) -> Result<(), ApiError> {
     let (owner_id,): (String,) = sqlx::query_as("SELECT owner_id FROM notes WHERE id = ?")
         .bind(note_id)
         .fetch_optional(&state.db)
