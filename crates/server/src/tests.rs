@@ -371,3 +371,225 @@ async fn framework_errors_use_the_json_format() {
     let wrong_method = server.get("/auth/login", None).await;
     assert_json_error(wrong_method, StatusCode::METHOD_NOT_ALLOWED).await;
 }
+
+// ---------------------------------------------------------------------------
+// E2EE share / inbox (Owner: Person 3)
+// ---------------------------------------------------------------------------
+
+mod e2ee {
+    use common::{
+        dto::E2eeInboxItem,
+        e2ee::{generate_identity_keypair, unwrap_note_key, wrap_note_key_for_recipient},
+    };
+
+    use super::*;
+
+    /// Đăng ký với pubkey tùy chọn (`""` = tài khoản không nhận được E2EE).
+    async fn register_with_pubkey(server: &TestServer, username: &str, pubkey: &str) -> String {
+        let body =
+            json!({ "username": username, "password": PASSWORD, "x25519_public_key": pubkey });
+        let resp = server.post("/auth/register", None, body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        resp.json::<AuthResponse>().await.unwrap().access_token
+    }
+
+    /// Đăng ký với keypair X25519 thật, trả `(token, secret, pubkey)`.
+    async fn register_with_keypair(
+        server: &TestServer,
+        username: &str,
+    ) -> (String, [u8; 32], [u8; 32]) {
+        let (secret, public) = generate_identity_keypair();
+        let token = register_with_pubkey(server, username, &encode_standard(&public)).await;
+        // Test chỉ cần bản copy; ở client thật khóa bí mật luôn nằm trong `Zeroizing`.
+        (token, *secret, public)
+    }
+
+    /// Body hợp lệ về hình thức (pubkey 32, wrapped 48, nonce 12) — server không thể biết
+    /// nó có mở được hay không.
+    fn share_body(note_id: &str, recipient: &str) -> Value {
+        json!({
+            "recipient_username": recipient,
+            "note_id": note_id,
+            "ephemeral_pubkey": encode_standard(&[9u8; 32]),
+            "encrypted_note_key_b64": encode_standard(&[1u8; 48]),
+            "key_nonce_b64": encode_standard(&[2u8; 12]),
+        })
+    }
+
+    async fn inbox(server: &TestServer, token: &str) -> Vec<E2eeInboxItem> {
+        let resp = server.get("/e2ee/inbox", Some(token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn alice_shares_and_bob_decrypts_from_inbox() {
+        let server = TestServer::start().await;
+        let (alice, _, _) = register_with_keypair(&server, "alice").await;
+        let (bob, bob_secret, bob_pub) = register_with_keypair(&server, "bob").await;
+        let (carol, _, _) = register_with_keypair(&server, "carol").await;
+
+        // Alice mã hóa và upload note, giữ khóa K ở client.
+        let key = generate_key();
+        let plaintext = b"E2EE: only Bob can read this";
+        let (ciphertext, nonce) = encrypt_note(&key, plaintext).unwrap();
+        let note_id = server
+            .post(
+                "/notes",
+                Some(&alice),
+                json!({
+                    "filename": "secret.txt",
+                    "ciphertext_b64": encode_standard(&ciphertext),
+                    "nonce_b64": encode_standard(&nonce),
+                }),
+            )
+            .await
+            .json::<UploadNoteResponse>()
+            .await
+            .unwrap()
+            .note_id;
+
+        // Alice bọc K cho Bob rồi gửi lên.
+        let (eph, wrapped, key_nonce) =
+            wrap_note_key_for_recipient(&bob_pub, &key, &note_id).unwrap();
+        let resp = server
+            .post(
+                "/e2ee/share",
+                Some(&alice),
+                json!({
+                    "recipient_username": "bob",
+                    "note_id": note_id,
+                    "ephemeral_pubkey": encode_standard(&eph),
+                    "encrypted_note_key_b64": encode_standard(&wrapped),
+                    "key_nonce_b64": encode_standard(&key_nonce),
+                }),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["share_id"].is_string());
+
+        // Bob mở inbox → unwrap → giải mã note.
+        let items = inbox(&server, &bob).await;
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.sender_username, "alice");
+        assert_eq!(item.filename, "secret.txt");
+        let k = unwrap_note_key(
+            &bob_secret,
+            &decode_standard(&item.ephemeral_pubkey)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            &decode_standard(&item.encrypted_note_key_b64).unwrap(),
+            &decode_nonce_standard(&item.key_nonce_b64).unwrap(),
+            &item.note_id,
+        )
+        .unwrap();
+        let decrypted = decrypt_note(
+            &k,
+            &decode_nonce_standard(&item.note_nonce_b64).unwrap(),
+            &decode_standard(&item.ciphertext_b64).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decrypted.as_slice(), plaintext);
+
+        // Inbox của người gửi và của người thứ ba vẫn rỗng.
+        assert!(inbox(&server, &alice).await.is_empty());
+        assert!(inbox(&server, &carol).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn share_requires_owner_and_a_valid_recipient() {
+        let server = TestServer::start().await;
+        let (alice, _, _) = register_with_keypair(&server, "alice").await;
+        let (bob, _, _) = register_with_keypair(&server, "bob").await;
+        register_with_pubkey(&server, "nokey", "").await;
+        let note_id = server.upload_id(&alice).await;
+
+        // Bob không phải chủ note → 403. Note không tồn tại → 404.
+        let resp = server
+            .post("/e2ee/share", Some(&bob), share_body(&note_id, "alice"))
+            .await;
+        assert_json_error(resp, StatusCode::FORBIDDEN).await;
+        let resp = server
+            .post(
+                "/e2ee/share",
+                Some(&alice),
+                share_body("no-such-note", "bob"),
+            )
+            .await;
+        assert_json_error(resp, StatusCode::NOT_FOUND).await;
+
+        // Người nhận không tồn tại / không có pubkey → 404. Tự share → 400.
+        for (recipient, status) in [
+            ("ghost", StatusCode::NOT_FOUND),
+            ("nokey", StatusCode::NOT_FOUND),
+            ("alice", StatusCode::BAD_REQUEST),
+        ] {
+            let resp = server
+                .post("/e2ee/share", Some(&alice), share_body(&note_id, recipient))
+                .await;
+            assert_json_error(resp, status).await;
+        }
+
+        // Không có lần nào ở trên được lưu.
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM e2ee_shares")
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn share_rejects_malformed_key_material() {
+        let server = TestServer::start().await;
+        let (alice, _, _) = register_with_keypair(&server, "alice").await;
+        register_with_keypair(&server, "bob").await;
+        let note_id = server.upload_id(&alice).await;
+
+        let cases = [
+            ("ephemeral_pubkey", encode_standard(&[9u8; 31])),
+            ("ephemeral_pubkey", "not base64!".to_string()),
+            ("encrypted_note_key_b64", encode_standard(&[1u8; 32])),
+            ("key_nonce_b64", encode_standard(&[2u8; 16])),
+        ];
+        for (field, value) in cases {
+            let mut body = share_body(&note_id, "bob");
+            body[field] = json!(value);
+            let resp = server.post("/e2ee/share", Some(&alice), body).await;
+            assert_json_error(resp, StatusCode::BAD_REQUEST).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn e2ee_routes_require_auth() {
+        let server = TestServer::start().await;
+        let resp = server.get("/e2ee/inbox", None).await;
+        assert_json_error(resp, StatusCode::UNAUTHORIZED).await;
+        let resp = server
+            .post("/e2ee/share", None, share_body("x", "bob"))
+            .await;
+        assert_json_error(resp, StatusCode::UNAUTHORIZED).await;
+    }
+
+    #[tokio::test]
+    async fn sharing_twice_is_allowed_and_deleting_the_note_clears_the_inbox() {
+        let server = TestServer::start().await;
+        let (alice, _, _) = register_with_keypair(&server, "alice").await;
+        let (bob, _, _) = register_with_keypair(&server, "bob").await;
+        let note_id = server.upload_id(&alice).await;
+
+        for _ in 0..2 {
+            let resp = server
+                .post("/e2ee/share", Some(&alice), share_body(&note_id, "bob"))
+                .await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        assert_eq!(inbox(&server, &bob).await.len(), 2);
+
+        let deleted = server.delete(&format!("/notes/{note_id}"), &alice).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(inbox(&server, &bob).await.is_empty());
+    }
+}
