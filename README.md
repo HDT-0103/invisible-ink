@@ -130,6 +130,46 @@ cargo run -p client -- --data-dir ./bob e2ee-inbox --out-dir ./inbox
 
 > **Tùy chọn thư mục dữ liệu cục bộ:** Dùng cờ `--data-dir <PATH>` hoặc biến môi trường `INVISIBLE_INK_DIR` để tách phiên đăng nhập/khóa giữa nhiều tài khoản khi demo trên cùng một máy.
 
+### Demo nhanh: Chạy thử & Truyền file giữa 2 người dùng
+
+1. **Khởi động server** (Terminal 1):
+   ```bash
+   cp .env.example .env   # Đảm bảo SERVER_PEPPER và JWT_SECRET >= 32 byte
+   cargo run -p server
+   ```
+   *(Nếu chạy qua mạng LAN cho máy khác kết nối vào, đặt `SERVER_ADDR=0.0.0.0:3000` trong `.env`; máy client thêm `--server http://<IP_MÁY_SERVER>:3000`.)*
+
+2. **Đăng ký 2 tài khoản & upload file** (Terminal 2, dùng `--data-dir` riêng khi demo trên cùng 1 máy; có thể dùng `./target/debug/client` sau khi `cargo build` để chạy nhanh hơn `cargo run -p client --`):
+   ```bash
+   ./target/debug/client --data-dir /tmp/alice register --username alice --password "alice-pass-123"
+   ./target/debug/client --data-dir /tmp/bob register --username bob --password "bob-pass-123"
+
+   # Alice mã hóa AES-256-GCM và tải file lên (hỗ trợ .txt, .pdf, ảnh, .zip...)
+   ./target/debug/client --data-dir /tmp/alice upload --file ./duong_dan_file.pdf
+   ```
+   *(Nếu shell đang bật biến môi trường proxy `HTTP_PROXY`/`HTTPS_PROXY`, thêm `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy` trước lệnh client để kết nối trực tiếp tới `127.0.0.1`.)*
+
+3. **Truyền file theo 1 trong 2 cách:**
+   - **Cách A — Link chia sẻ tạm thời (Zero-Knowledge `#key=...`):**
+     ```bash
+     # Alice tạo link (ví dụ hết hạn sau 3600s, tối đa 1 lượt xem)
+     ./target/debug/client --data-dir /tmp/alice share --note-id <NOTE_ID> --expires-in-secs 3600 --max-views 1
+
+     # Người nhận tải và giải mã từ URL nhận được
+     ./target/debug/client --data-dir /tmp/bob fetch-share --url "http://127.0.0.1:3000/share/<TOKEN>#key=<AES_KEY>" --out ./file_nhan_duoc.pdf
+     ```
+   - **Cách B — Chia sẻ đầu-cuối (E2EE X25519):**
+     ```bash
+     # Bob lấy fingerprint khóa công khai để Alice đối chiếu
+     ./target/debug/client --data-dir /tmp/bob e2ee-fingerprint
+
+     # Alice gửi note cho Bob kèm fingerprint vừa nhận
+     ./target/debug/client --data-dir /tmp/alice e2ee-share --note-id <NOTE_ID> --recipient bob --fingerprint "<FINGERPRINT_CUA_BOB>"
+
+     # Bob mở inbox để tự động unwrap khóa và giải mã file
+     ./target/debug/client --data-dir /tmp/bob e2ee-inbox --out-dir ./bob_inbox
+     ```
+
 ## 5. Chạy Kiểm thử & Benchmark
 
 ### Chạy toàn bộ bộ test
