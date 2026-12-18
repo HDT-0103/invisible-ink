@@ -1,6 +1,6 @@
 # Rust / Cargo
 /target/
-Cargo.lock
+# Cargo.lock được commit: đây là ứng dụng, bản nộp phải build đúng phiên bản đã test.
 
 # Environment & Secrets
 .env
@@ -19,3 +19,7 @@ Cargo.lock
 .idea/
 .vscode/
 *.swp
+
+# Log kiểm thử sinh lại mỗi lần chạy; bản nộp lấy log mới từ package.sh
+/project_02_test/logs/
+/dist/
