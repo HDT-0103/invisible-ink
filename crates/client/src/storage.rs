@@ -6,7 +6,10 @@
 use std::{collections::HashMap, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
-use common::aes::{decode_key_url_safe, encode_key_url_safe, KEY_SIZE};
+use common::{
+    aes::{decode_key_url_safe, decode_standard, encode_key_url_safe, encode_standard, KEY_SIZE},
+    e2ee::X25519_KEY_SIZE,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -99,6 +102,70 @@ impl LocalStore {
         let json = serde_json::to_string_pretty(keys)?;
         fs::write(self.keys_path(), json).context("failed to write note_keys.json")
     }
+
+    // --- E2EE identity keys (Person 3) ---------------------------------------------------
+
+    fn identity_path(&self) -> PathBuf {
+        self.dir.join("identity_key.json")
+    }
+
+    /// Lưu khóa bí mật X25519 của `username`. File là map `username -> secret (Base64)` để
+    /// đăng ký tài khoản thứ hai trong cùng thư mục không xóa mất khóa của tài khoản trước
+    /// (mất khóa = không bao giờ mở lại được inbox cũ).
+    pub fn save_identity_key(&self, username: &str, secret: &[u8; X25519_KEY_SIZE]) -> Result<()> {
+        let mut keys = self.load_all_identity_keys()?;
+        keys.insert(username.to_string(), encode_standard(secret));
+        let json = Zeroizing::new(serde_json::to_string_pretty(&keys)?);
+        write_private_file(&self.identity_path(), json.as_bytes())
+            .context("failed to write identity_key.json")
+    }
+
+    pub fn load_identity_key(
+        &self,
+        username: &str,
+    ) -> Result<Option<Zeroizing<[u8; X25519_KEY_SIZE]>>> {
+        let keys = self.load_all_identity_keys()?;
+        let Some(encoded) = keys.get(username) else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(decode_standard(encoded)?);
+        let mut secret = Zeroizing::new([0u8; X25519_KEY_SIZE]);
+        if bytes.len() != X25519_KEY_SIZE {
+            anyhow::bail!("identity key for '{username}' is corrupted");
+        }
+        secret.copy_from_slice(&bytes);
+        Ok(Some(secret))
+    }
+
+    fn load_all_identity_keys(&self) -> Result<HashMap<String, String>> {
+        let path = self.identity_path();
+        if !path.exists() {
+            return Ok(HashMap::new());
+        }
+        let raw =
+            Zeroizing::new(fs::read_to_string(&path).context("failed to read identity_key.json")?);
+        serde_json::from_str(&raw).context("failed to parse identity_key.json")
+    }
+}
+
+/// Ghi file chỉ chủ sở hữu đọc/ghi được (0600 trên Unix): khóa bí mật không được để
+/// người dùng khác trên cùng máy đọc. `set_permissions` sửa cả file đã tồn tại từ trước,
+/// vì `mode()` chỉ có tác dụng lúc tạo file mới.
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(data)?;
+    }
+    #[cfg(not(unix))]
+    options.open(path)?.write_all(data)?;
+    Ok(())
 }
 
 fn default_data_dir() -> PathBuf {
@@ -109,4 +176,36 @@ fn default_data_dir() -> PathBuf {
         return PathBuf::from(user_profile).join(".invisible-ink");
     }
     PathBuf::from(".invisible-ink")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_keys_roundtrip_per_user_with_private_permissions() {
+        let dir = std::env::temp_dir().join(format!("ink-identity-test-{}", std::process::id()));
+        let store = LocalStore::new(Some(dir.clone())).unwrap();
+
+        store.save_identity_key("alice", &[1u8; 32]).unwrap();
+        store.save_identity_key("bob", &[2u8; 32]).unwrap();
+        // Tài khoản thứ hai không xóa khóa của tài khoản thứ nhất.
+        assert_eq!(
+            *store.load_identity_key("alice").unwrap().unwrap(),
+            [1u8; 32]
+        );
+        assert_eq!(*store.load_identity_key("bob").unwrap().unwrap(), [2u8; 32]);
+        assert!(store.load_identity_key("carol").unwrap().is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("identity_key.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

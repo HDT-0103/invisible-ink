@@ -1,7 +1,11 @@
 mod api;
 mod storage;
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -10,7 +14,14 @@ use common::{
         decode_key_url_safe, decode_nonce_standard, decode_standard, decrypt_note,
         encode_key_url_safe, encode_standard, encrypt_note, generate_key, KEY_SIZE,
     },
-    dto::{CreateShareRequest, LoginRequest, RegisterRequest, UploadNoteRequest},
+    dto::{
+        CreateShareRequest, E2eeInboxItem, E2eeShareRequest, LoginRequest, RegisterRequest,
+        UploadNoteRequest,
+    },
+    e2ee::{
+        fingerprint, generate_identity_keypair, public_key_from_secret, unwrap_note_key,
+        wrap_note_key_for_recipient, X25519_KEY_SIZE,
+    },
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -38,15 +49,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Register a new user account and store the returned JWT access token
+    /// Register a new user account, generate its X25519 E2EE identity key locally,
+    /// and store the returned JWT access token
     Register {
         #[arg(long)]
         username: String,
         #[arg(long)]
         password: String,
-        /// Optional base64 X25519 public key (Person 3 will wire automatic keypair generation)
-        #[arg(long, default_value = "")]
-        pubkey: String,
     },
     /// Authenticate and store the returned JWT access token
     Login {
@@ -118,9 +127,18 @@ enum Commands {
         note_id: String,
         #[arg(long)]
         recipient: String,
+        /// Recipient's key fingerprint obtained out-of-band; the share is aborted on mismatch
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
     /// Fetch and decrypt notes shared with you via E2EE
-    E2eeInbox,
+    E2eeInbox {
+        /// Directory for decrypted files (existing files are never overwritten)
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+    },
+    /// Print your own E2EE public key fingerprint, to give to people who share with you
+    E2eeFingerprint,
 }
 
 /// Constructs a Zero-Knowledge share URL of the form:
@@ -189,18 +207,20 @@ async fn main() -> Result<()> {
     let client = ApiClient::new(&cli.server, saved_token);
 
     match cli.command {
-        Commands::Register {
-            username,
-            password,
-            pubkey,
-        } => {
+        Commands::Register { username, password } => {
+            // Khóa bí mật sinh và nằm lại trên máy này; server chỉ nhận pubkey.
+            let (secret, public) = generate_identity_keypair();
             let resp = client
                 .register(&RegisterRequest {
                     username: username.clone(),
                     password,
-                    x25519_public_key: pubkey,
+                    x25519_public_key: encode_standard(&public),
                 })
                 .await?;
+            // Lưu sau khi server chấp nhận: đăng ký thất bại (trùng tên...) thì không ghi gì.
+            store
+                .save_identity_key(&username, &secret)
+                .context("account created but the E2EE identity key could not be saved")?;
             store.save_session(&SessionData {
                 username: username.clone(),
                 access_token: resp.access_token,
@@ -210,6 +230,7 @@ async fn main() -> Result<()> {
                 "Registered user '{username}' and saved session token (expires_at={}).",
                 resp.expires_at
             );
+            println!("E2EE key fingerprint: {}", fingerprint(&public));
         }
 
         Commands::Login { username, password } => {
@@ -371,15 +392,190 @@ async fn main() -> Result<()> {
             );
         }
 
-        Commands::E2eeShare { note_id, recipient } => {
-            println!("TODO(Person 3): E2EE share note {note_id} with {recipient}");
+        Commands::E2eeShare {
+            note_id,
+            recipient,
+            fingerprint: expected,
+        } => {
+            let note_key = resolve_note_key(&store, &note_id, None)?;
+            let resp = client.get_pubkey(&recipient).await?;
+            let pubkey: [u8; X25519_KEY_SIZE] = decode_standard(&resp.x25519_public_key)?
+                .try_into()
+                .map_err(|_| anyhow!("'{recipient}' has no valid X25519 public key"))?;
+
+            // Pubkey đến từ server, nên server có thể tráo (MITM). Chỉ fingerprint so qua
+            // kênh khác mới chứng minh được đây đúng là khóa của người nhận.
+            let actual = fingerprint(&pubkey);
+            println!("Recipient '{recipient}' key fingerprint: {actual}");
+            match expected {
+                Some(exp) if normalize_fingerprint(&exp) == normalize_fingerprint(&actual) => {
+                    println!("  OK: matches --fingerprint");
+                }
+                Some(_) => {
+                    return Err(anyhow!(
+                        "fingerprint mismatch: the server may have substituted '{recipient}''s \
+                         key; nothing was shared"
+                    ));
+                }
+                None => println!(
+                    "  Not verified: compare it with {recipient} out-of-band, or pass --fingerprint"
+                ),
+            }
+
+            let (ephemeral, wrapped, key_nonce) =
+                wrap_note_key_for_recipient(&pubkey, &note_key, &note_id)?;
+            client
+                .e2ee_share(&E2eeShareRequest {
+                    recipient_username: recipient.clone(),
+                    note_id: note_id.clone(),
+                    ephemeral_pubkey: encode_standard(&ephemeral),
+                    encrypted_note_key_b64: encode_standard(&wrapped),
+                    key_nonce_b64: encode_standard(&key_nonce),
+                })
+                .await?;
+            println!("Shared note {note_id} with '{recipient}' (end-to-end encrypted).");
         }
-        Commands::E2eeInbox => {
-            println!("TODO(Person 3): fetch and decrypt E2EE inbox");
+
+        Commands::E2eeInbox { out_dir } => {
+            let secret = load_own_identity_key(&store)?;
+            let items = client.e2ee_inbox().await?;
+            if items.is_empty() {
+                println!("E2EE inbox is empty.");
+                return Ok(());
+            }
+            fs::create_dir_all(&out_dir)
+                .with_context(|| format!("failed to create {}", out_dir.display()))?;
+
+            // Một share hỏng (bị sửa, bọc sai khóa) không chặn các share còn lại.
+            let mut failed = 0;
+            for item in &items {
+                match open_inbox_item(&secret, item) {
+                    Ok(plaintext) => {
+                        let path = write_new_file(&out_dir, &item.filename, &plaintext)?;
+                        println!(
+                            "  OK  '{}' from '{}' ({} bytes) -> {}",
+                            item.filename,
+                            item.sender_username,
+                            plaintext.len(),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!(
+                            "  ERR share {} from '{}': {e:#}",
+                            item.share_id, item.sender_username
+                        );
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(anyhow!(
+                    "{failed} of {} share(s) could not be opened",
+                    items.len()
+                ));
+            }
+        }
+
+        Commands::E2eeFingerprint => {
+            let secret = load_own_identity_key(&store)?;
+            println!("{}", fingerprint(&public_key_from_secret(&secret)));
         }
     }
 
     Ok(())
+}
+
+/// Khóa bí mật E2EE của người đang đăng nhập, đọc từ `identity_key.json` trên máy này.
+fn load_own_identity_key(store: &LocalStore) -> Result<Zeroizing<[u8; X25519_KEY_SIZE]>> {
+    let session = store
+        .load_session()?
+        .ok_or_else(|| anyhow!("authentication required: please run `login` first"))?;
+    store.load_identity_key(&session.username)?.ok_or_else(|| {
+        anyhow!(
+            "no E2EE identity key for '{}' in this data directory; it is only stored on the \
+             machine where the account was registered",
+            session.username
+        )
+    })
+}
+
+/// Unwrap khóa note rồi giải mã note. Trả bản rõ trong `Zeroizing`.
+fn open_inbox_item(
+    secret: &[u8; X25519_KEY_SIZE],
+    item: &E2eeInboxItem,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let ephemeral: [u8; X25519_KEY_SIZE] = decode_standard(&item.ephemeral_pubkey)?
+        .try_into()
+        .map_err(|_| anyhow!("ephemeral public key is not 32 bytes"))?;
+    let note_key = unwrap_note_key(
+        secret,
+        &ephemeral,
+        &decode_standard(&item.encrypted_note_key_b64)?,
+        &decode_nonce_standard(&item.key_nonce_b64)?,
+        &item.note_id,
+    )?;
+    let plaintext = decrypt_note(
+        &note_key,
+        &decode_nonce_standard(&item.note_nonce_b64)?,
+        &decode_standard(&item.ciphertext_b64)?,
+    )?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Ghi `data` vào `dir` dưới tên `filename` mà không bao giờ ghi đè hay thoát khỏi `dir`.
+///
+/// - Tên file do NGƯỜI GỬI đặt, nên chỉ lấy phần `file_name()`: `../../.ssh/x` → `x`.
+/// - Trùng tên thì thử `name (1).ext`, `name (2).ext`... (quyết định 8).
+/// - `create_new` tạo file nguyên tử (O_EXCL): không có khoảng hở giữa "kiểm tra tồn tại"
+///   và "ghi", và không đi theo symlink có sẵn.
+fn write_new_file(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf> {
+    let name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("e2ee-note");
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+
+    for n in 0..1000 {
+        let candidate = match (n, ext) {
+            (0, _) => name.to_string(),
+            (_, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (_, None) => format!("{stem} ({n})"),
+        };
+        let path = dir.join(candidate);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(data)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", path.display()))
+            }
+        }
+    }
+    Err(anyhow!(
+        "too many files named '{name}' in {}",
+        dir.display()
+    ))
+}
+
+/// So fingerprint không phân biệt hoa/thường và dấu cách.
+fn normalize_fingerprint(fp: &str) -> String {
+    fp.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
 }
 
 fn resolve_note_key(
@@ -419,6 +615,30 @@ mod tests {
     fn test_parse_share_url_missing_fragment_fails() {
         let err = parse_share_url("http://127.0.0.1:3000/share/tok_abc123").unwrap_err();
         assert!(err.to_string().contains("fragment"));
+    }
+
+    #[test]
+    fn write_new_file_strips_paths_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("ink-e2ee-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let first = write_new_file(&dir, "../../evil/report.txt", b"one").unwrap();
+        let second = write_new_file(&dir, "report.txt", b"two").unwrap();
+        let third = write_new_file(&dir, "..", b"three").unwrap();
+
+        assert_eq!(first, dir.join("report.txt"));
+        assert_eq!(second, dir.join("report (1).txt"));
+        assert_eq!(third, dir.join("e2ee-note"));
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_comparison_ignores_case_and_spaces() {
+        assert_eq!(
+            normalize_fingerprint("AB12 cd34"),
+            normalize_fingerprint("ab12CD34")
+        );
     }
 
     #[test]
