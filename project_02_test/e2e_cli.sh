@@ -5,11 +5,13 @@
 #
 # Dùng: e2e_cli.sh <thư_mục_source>   (run_all_tests.sh tự truyền tham số này)
 set -uo pipefail
+for c in curl sqlite3; do command -v "$c" >/dev/null || { echo "Thiếu công cụ: $c"; exit 1; }; done
 
 SRC="$(cd "${1:?cần đường dẫn tới thư mục source}" && pwd)"
 SERVER_BIN="$SRC/target/debug/server"
 CLIENT_BIN="$SRC/target/debug/client"
 WORK="$(mktemp -d)"
+command -v cygpath >/dev/null && WORK="$(cygpath -m "$WORK")"
 PORT=$((20000 + RANDOM % 20000))
 URL="http://127.0.0.1:$PORT"
 PASS=0
@@ -115,7 +117,7 @@ check_fails "eve có JWT của bob nhưng không có khoá X25519" "no E2EE iden
 if [[ "$(uname)" != MINGW* && "$(uname)" != CYGWIN* ]]; then
     check "identity_key.json quyền 600" bash -c "ls -l '$WORK/bob/identity_key.json' | grep -q '^-rw-------'"
 fi
-check "DB e2ee_shares: wrapped 48 B, nonce 12 B" bash -c "[[ \$(sqlite3 '$WORK/e2e.db' 'SELECT DISTINCT length(encrypted_note_key) || \"/\" || length(key_nonce) FROM e2ee_shares') == 48/12 ]]"
+check "DB e2ee_shares: wrapped 48 B, nonce 12 B" bash -c "[[ \$(sqlite3 '$WORK/e2e.db' 'SELECT DISTINCT length(encrypted_note_key) || char(47) || length(key_nonce) FROM e2ee_shares') == 48/12 ]]"
 check "xoá note → inbox bob rỗng (cascade)" bash -c "'$CLIENT_BIN' --server '$URL' --data-dir '$WORK/alice' delete --note-id '$NOTE' && '$CLIENT_BIN' --server '$URL' --data-dir '$WORK/bob' e2ee-inbox | grep -q empty"
 
 echo
